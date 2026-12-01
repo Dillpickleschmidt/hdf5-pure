@@ -77,6 +77,8 @@ mod datatype_metadata;
 mod extensible_array;
 #[path = "allocation_bounds/free_space.rs"]
 mod free_space;
+#[path = "allocation_bounds/stored_chunk_size.rs"]
+mod stored_chunk_size;
 
 #[global_allocator]
 static ALLOC: heapscope::Alloc = heapscope::Alloc::system();

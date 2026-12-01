@@ -117,7 +117,8 @@ impl ChunkSpanReader {
     /// # Errors
     ///
     /// Returns [`FormatError::OffsetOverflow`] if the chunk's exclusive end exceeds [`u64::MAX`],
-    /// or [`FormatError::ValueTooLargeForPlatform`] if a span's length exceeds [`usize::MAX`].
+    /// [`FormatError::UnexpectedSourceEof`] if the chunk's span ends past the source, or
+    /// [`FormatError::ValueTooLargeForPlatform`] if a span's length exceeds [`usize::MAX`].
     /// Propagates source read errors.
     pub(crate) fn chunk_bytes<S: StoredRead + ?Sized>(
         &mut self,
@@ -134,6 +135,14 @@ impl ChunkSpanReader {
                 self.scratch = source.read_exact_at(address, len)?;
                 return Ok(&self.scratch);
             };
+            // The span's length comes from stored chunk sizes, and a malformed file can store a
+            // size larger than the file. Check the end before the buffer takes that length.
+            if span.end().get() > source.len() {
+                return Err(FormatError::UnexpectedSourceEof {
+                    expected: span.end().get(),
+                    available: source.len(),
+                });
+            }
             // Reuse the buffer rather than replacing it, so peak stays one span
             // rather than the two a fresh allocation would briefly hold. The
             // held span is cleared first: a failed read leaves `buf` holding
