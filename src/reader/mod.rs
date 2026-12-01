@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::iter::FusedIterator;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,7 +34,6 @@ use crate::address::BaseAddress;
 use crate::address::OpenedImageContext;
 use crate::address::StoredAddress;
 use crate::address::StoredAddressExt;
-use crate::chunked_read::ChunkDecoding;
 use crate::chunked_read::ChunkRead;
 use crate::edit::AppendBuilder;
 use crate::edit::AppendGeometry;
@@ -116,9 +116,12 @@ use crate::types::{self, AttrValue, DType};
 use crate::vl_data::{self, VlElement, VlenStringReadOptions};
 use crate::width::FormatWidths;
 
+mod chunks;
 mod opened_source;
 
 pub(crate) use opened_source::OpenedSource;
+
+use chunks::{ChunkIter, ChunkReport, ChunkWalk};
 
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -7109,8 +7112,71 @@ the same commit to replace it",
     /// filter metadata is invalid. Propagates errors from resolving the dataset or reading
     /// its metadata.
     pub fn chunks(&self) -> Result<Vec<Chunk>, Error> {
+        let report = self.chunk_report()?;
+        self.raw_chunks()?
+            .into_iter()
+            .map(|info| report.chunk(info))
+            .collect()
+    }
+
+    /// Returns an iterator over every allocated chunk, in the order [`chunks`](Self::chunks)
+    /// returns them.
+    ///
+    /// Under a version 1 B-tree index, the iterator reads index nodes as it advances. The
+    /// iterator holds the chunk records of one leaf node. The iterator keeps the address of
+    /// each node that it reads, so a repeated node is an error. A damaged node gives an error
+    /// item when the iterator reaches that node. Under any other index, this method reads the
+    /// index whole before it returns, and the iterator holds every chunk record.
+    ///
+    /// An item is [`Error::StaleChunkIterator`] if the file changes after this call. The
+    /// iterator ends after an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] if the dataset is not chunked, if its layout or filter metadata
+    /// is invalid, or if an index that this method reads whole is invalid. Propagates errors
+    /// from resolving the dataset or reading its metadata.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdf5_pure::{File, FileBuilder};
+    ///
+    /// let mut builder = FileBuilder::new();
+    /// builder
+    ///     .create_dataset("samples")
+    ///     .with_i32_data(&[1, 2, 3, 4, 5])
+    ///     .with_chunks(&[2]);
+    /// let file = File::from_bytes(builder.finish()?)?;
+    ///
+    /// let mut stored = 0;
+    /// for chunk in file.dataset("samples")?.iter_chunks()? {
+    ///     stored += chunk?.storage_size;
+    /// }
+    /// assert_eq!(stored, 3 * 2 * 4);
+    /// # Ok::<(), hdf5_pure::Error>(())
+    /// ```
+    pub fn iter_chunks(
+        &self,
+    ) -> Result<impl FusedIterator<Item = Result<Chunk, Error>> + use<>, Error> {
+        let content_revision = self.file.content_revision();
+        let report = self.chunk_report()?;
+        Ok(ChunkIter {
+            file: Arc::clone(&self.file),
+            content_revision,
+            walk: Some(self.chunk_walk()?),
+            report,
+        })
+    }
+
+    /// Returns what each [`Chunk`] reports besides its index record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] if the dataset is not chunked or its layout or filter metadata
+    /// is invalid. Propagates errors from resolving the dataset or reading its metadata.
+    fn chunk_report(&self) -> Result<ChunkReport, Error> {
         let dataspace = self.dataspace()?;
-        let rank = dataspace.dimensions.len();
         let DataLayout::Chunked {
             flags,
             chunk_dimensions,
@@ -7122,27 +7188,13 @@ the same commit to replace it",
             )
             .into());
         };
-        let filters: Arc<[Filter]> = self.filter_pipeline()?.into();
-        let addresses = self.file.addresses();
-        self.raw_chunks()?
-            .into_iter()
-            .map(|c| {
-                let bypassed_raw = ChunkDecoding::at_extent(
-                    flags,
-                    &chunk_dimensions,
-                    &dataspace.dimensions,
-                    &c.offsets,
-                ) == ChunkDecoding::Verbatim;
-                Ok(Chunk::new(
-                    Arc::clone(&filters),
-                    c.offsets.into_iter().take(rank).collect(),
-                    addresses.resolve(c.address)?.get(),
-                    c.chunk_size.get(),
-                    c.filter_mask,
-                    bypassed_raw,
-                )?)
-            })
-            .collect()
+        Ok(ChunkReport {
+            filters: self.filter_pipeline()?.into(),
+            flags,
+            chunk_dimensions,
+            dimensions: dataspace.dimensions,
+            addresses: self.file.addresses(),
+        })
     }
 
     /// Returns the filter pipeline in application order.
@@ -7930,6 +7982,25 @@ the same commit to replace it",
     /// index type the reader supports (v3 B-tree and all five v4 index types, including the
     /// version 2 B-tree).
     pub(crate) fn raw_chunks(&self) -> Result<Vec<crate::chunked_read::ChunkInfo>, Error> {
+        let mut walk = self.chunk_walk()?;
+        self.file.with_opened_source(|source| {
+            let indexes = PhysicalSource::new(source).stored();
+            Ok(std::iter::from_fn(|| walk.next(&indexes)).collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Starts a walk over the chunk index of this chunked dataset.
+    ///
+    /// The walk reads a version 1 B-tree index as it advances. This method reads any other
+    /// index whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] if the dataset is not chunked or if its layout is invalid.
+    /// Under an index that this method reads whole, this method also returns [`Error::Format`]
+    /// if the chunk index is invalid. Propagates errors from resolving the dataset or reading
+    /// its metadata.
+    fn chunk_walk(&self) -> Result<ChunkWalk, Error> {
         let DataLayout::Chunked {
             chunk_dimensions,
             index,
@@ -7942,7 +8013,7 @@ the same commit to replace it",
         };
         // An undefined index address means no storage is allocated yet.
         if index.address().is_none() {
-            return Ok(Vec::new());
+            return Ok(ChunkWalk::default());
         }
         let dataspace = self.dataspace()?;
         let elem_size = crate::datatype::stored_element_size_usize(
@@ -7954,13 +8025,20 @@ the same commit to replace it",
         // reports stays in that frame.
         self.file.with_opened_source(|source| {
             let indexes = PhysicalSource::new(source).stored();
-            Ok(crate::chunked_read::collect_chunks_for_layout_from_source(
-                &indexes,
+            Ok(ChunkWalk::new(
                 index,
                 &chunk_dimensions,
-                &dataspace,
-                elem_size.get() as u64,
-                self.file.widths,
+                self.file.widths.offsets,
+                || {
+                    crate::chunked_read::collect_chunks_for_layout_from_source(
+                        &indexes,
+                        index,
+                        &chunk_dimensions,
+                        &dataspace,
+                        elem_size.get() as u64,
+                        self.file.widths,
+                    )
+                },
             )?)
         })
     }

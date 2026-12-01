@@ -39,8 +39,8 @@ use hdf5_pure::RepackOptions;
 use hdf5_pure::StoredAddress;
 use hdf5_pure::UserblockSize;
 use hdf5_pure::{
-    ChunkCacheStats, EditBacking, File, FileAccessProperties, FileBuilder, FileSpaceStrategy,
-    MaxExtent, MemoryStrategy, SyncPolicy,
+    Chunk, ChunkCacheStats, EditBacking, File, FileAccessProperties, FileBuilder,
+    FileSpaceStrategy, MaxExtent, MemoryStrategy, SyncPolicy,
 };
 use hdf5_pure_core::__private::StoredAddressExt;
 use hdf5_pure_format::__private::AccessMode;
@@ -54,6 +54,7 @@ use hdf5_pure_format::__private::OwnedLink;
 use hdf5_pure_format::__private::OwnedLinkTarget;
 use rstest::rstest;
 use test_util::allocation;
+use test_util::btree::v1 as btree_v1;
 use test_util::data_layout;
 use test_util::dataspace;
 use test_util::datatype;
@@ -1370,6 +1371,115 @@ fn a_cold_implicit_read_bounds_extra_allocations_beyond_a_warm_read(
         "a cold read through an implicit index of {CHUNKS} chunks must allocate the \
          {index_bytes} bytes of the index it retains and little else beside the warm read: \
          cold: {cold}; warm: {warm}"
+    );
+}
+
+/// Returns a file image whose dataset "data" holds `chunks` chunks of one `f64` element each.
+///
+/// A version 1 B-tree indexes the chunks. Each full node of the tree holds 64 entries.
+fn version_1_b_tree_file(chunks: u64) -> Vec<u8> {
+    const ENTRIES: usize = 64;
+
+    let mut image = Image::starting_with(&[0; 64]);
+    let data = image.append(&vec![0; usize::try_from(chunks * 8).unwrap()]) as u64;
+    let key = |offset: u64| btree_v1::chunk_key(8, 0, &[offset, 0]);
+    // The first chunk offset under each entry, and the address that the entry points at.
+    let mut entries: Vec<(u64, u64)> = (0..chunks)
+        .map(|offset| (offset, data + 8 * offset))
+        .collect();
+    let mut level = 0;
+    while entries.len() > 1 || level == 0 {
+        let mut nodes = Vec::new();
+        for (index, group) in entries.chunks(ENTRIES).enumerate() {
+            let end = entries
+                .get((index + 1) * ENTRIES)
+                .map_or(chunks, |&(offset, _)| offset);
+            let mut keys: Vec<_> = group.iter().map(|&(offset, _)| key(offset)).collect();
+            keys.push(key(end));
+            let children: Vec<_> = group.iter().map(|&(_, address)| address).collect();
+            let address = image.append(&btree_v1::node(
+                btree_v1::NodeType::CHUNK,
+                level,
+                &keys,
+                &children,
+                Widths::EIGHT,
+            ));
+            nodes.push((group[0].0, address as u64));
+        }
+        entries = nodes;
+        level += 1;
+    }
+    image.build_with_dataset(
+        "data",
+        [
+            Message::new(
+                MessageType::DATASPACE,
+                &dataspace::v2(
+                    1,
+                    dataspace::Flags::NONE,
+                    dataspace::Kind::SIMPLE,
+                    &[chunks],
+                    None,
+                ),
+            ),
+            Message::new(MessageType::DATATYPE, &datatype::f64_le()),
+            Message::new(
+                MessageType::DATA_LAYOUT,
+                &data_layout::chunked(entries[0].1, &[1], 8),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn iterating_version_1_b_tree_chunks_holds_one_node_of_them_at_a_time() {
+    const SMALL: u64 = 4_096;
+    const LARGE: u64 = 65_536;
+
+    let measured = [
+        (
+            SMALL,
+            "iter_chunks_version_1_small",
+            "chunks_version_1_small",
+        ),
+        (
+            LARGE,
+            "iter_chunks_version_1_large",
+            "chunks_version_1_large",
+        ),
+    ]
+    .map(|(chunks, iter_region, list_region)| {
+        let file = File::from_bytes(version_1_b_tree_file(chunks)).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.chunk_index().unwrap(), Some(ChunkIndex::BTreeV1));
+        let (offsets, iterated) = allocation::measure(iter_region, || {
+            let mut next = 0;
+            for chunk in ds.iter_chunks().unwrap() {
+                assert_eq!(chunk.unwrap().offset, [next]);
+                next += 1;
+            }
+            next
+        });
+        let (list, listed) = allocation::measure(list_region, || ds.chunks().unwrap());
+        assert_eq!(offsets, chunks);
+        assert_eq!(list.len() as u64, chunks);
+        (iterated, listed)
+    });
+    let [(small_iterated, _), (large_iterated, large_listed)] = measured;
+    // Each reported chunk allocates its offset vector, so this measurement counts one
+    // allocation for each chunk.
+    assert!(large_iterated.blocks >= LARGE, "{large_iterated}");
+    // The larger tree has 976 more nodes. The walk keeps the address of each node that it
+    // reads, at about 21 bytes per node. In each tree, the walk keeps the chunks of one leaf
+    // node, and that size is the same in both trees.
+    assert!(
+        large_iterated.peak_bytes < small_iterated.peak_bytes + (LARGE - SMALL),
+        "iterating a version 1 B-tree must hold one node of chunks and less than one byte per \
+         chunk: {SMALL} chunks: {small_iterated}; {LARGE} chunks: {large_iterated}"
+    );
+    assert!(
+        large_listed.peak_bytes >= LARGE * size_of::<Chunk>() as u64,
+        "{large_listed}"
     );
 }
 

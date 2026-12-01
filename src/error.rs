@@ -273,6 +273,13 @@ pub enum Error {
     /// onto an object in the file names that object however the staged set
     /// changes around it.
     StagingWithdrawn(String),
+    /// A chunk iterator reports this error when the file changes after
+    /// [`crate::Dataset::iter_chunks`] creates it.
+    ///
+    /// An edit can rewrite the chunk index and move or free a chunk. A chunk that the iterator
+    /// has not reported can then name the wrong storage. This error ends the iterator. Call
+    /// [`crate::Dataset::iter_chunks`] again to read the current index.
+    StaleChunkIterator,
     /// A [`crate::Dataset`] / [`crate::Group`] handle reached by object
     /// reference ([`crate::Dataset::dereference`]) was used after the file
     /// changed under it.
@@ -374,6 +381,10 @@ impl fmt::Display for Error {
             Error::ReadOnly => write!(
                 f,
                 "cannot write to a read-only file; open it with File::open_rw"
+            ),
+            Error::StaleChunkIterator => write!(
+                f,
+                "the file changed during chunk iteration; call Dataset::iter_chunks again"
             ),
             Error::StaleHandle => write!(
                 f,

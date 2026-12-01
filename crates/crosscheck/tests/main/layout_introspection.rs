@@ -20,7 +20,7 @@ use hdf5::file::LibraryVersion;
 use hdf5_pure::DeflateLevel;
 use hdf5_pure::FilterId;
 use hdf5_pure::FilterParameters;
-use hdf5_pure::{Chunk, ChunkIndex, File, FileBuilder, Layout, MaxExtent, MessageType};
+use hdf5_pure::{Chunk, ChunkIndex, Dataset, File, FileBuilder, Layout, MaxExtent, MessageType};
 use hdf5_pure::{Error, FormatError};
 use hdf5_pure_format::__private::{AccessMode, ObjectHeader};
 use hdf5_pure_format::__private::{FormatWidths, LengthWidth, OffsetWidth};
@@ -262,6 +262,10 @@ fn chunk_i32_at(path: &std::path::Path, chunk: &Chunk) -> Vec<i32> {
         .collect()
 }
 
+fn iterated_chunks(ds: &Dataset) -> Vec<Chunk> {
+    ds.iter_chunks().unwrap().collect::<Result<_, _>>().unwrap()
+}
+
 // ---- storage classes --------------------------------------------------------
 
 #[test]
@@ -344,6 +348,7 @@ fn c_single_chunk_classifies() {
     let ds = f.dataset("d").unwrap();
     assert_eq!(ds.chunk_index().unwrap(), Some(ChunkIndex::SingleChunk));
     let chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunk_i32_at(&path, &chunks[0]), (0..8).collect::<Vec<_>>());
 }
@@ -370,6 +375,7 @@ fn c_fixed_array_addresses_are_absolute() {
     assert_eq!(ds.chunk_index().unwrap(), Some(ChunkIndex::FixedArray));
 
     let mut chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 2);
     chunks.sort_by_key(|c| c.offset.clone());
     assert_eq!(chunks[0].offset, vec![0]);
@@ -404,6 +410,7 @@ fn c_extensible_array_supports_append() {
     assert!(index.supports_inplace_append());
 
     let mut chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 2);
     chunks.sort_by_key(|c| c.offset.clone());
     assert_eq!(chunk_i32_at(&path, &chunks[0]), vec![0, 1, 2, 3]);
@@ -436,6 +443,7 @@ fn c_legacy_btree_v1_classifies_and_reads() {
     assert!(!ChunkIndex::BTreeV1.supports_inplace_append());
 
     let mut chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 2);
     chunks.sort_by_key(|c| c.offset.clone());
     assert_eq!(chunk_i32_at(&path, &chunks[0]), vec![0, 1, 2, 3]);
@@ -549,6 +557,7 @@ fn c_btree_v2_unfiltered_enumerates_multi_level_tree() {
     ));
 
     let mut chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 144);
     chunks.sort_by_key(|chunk| chunk.offset.clone());
     assert!(
@@ -590,6 +599,7 @@ fn c_btree_v2_filtered_reads_type_11_records() {
     let ds = f.dataset("d").unwrap();
     assert_eq!(ds.chunk_index().unwrap(), Some(ChunkIndex::BTreeV2));
     let chunks = ds.chunks().unwrap();
+    assert_eq!(iterated_chunks(&ds), chunks);
     assert_eq!(chunks.len(), 100);
     assert!(
         chunks

@@ -463,20 +463,10 @@ pub fn collect_chunk_info_from_source<S: StoredRead + ?Sized>(
     ndims: usize,
     offset_width: OffsetWidth,
 ) -> Result<Vec<ChunkInfo>, FormatError> {
-    let metadata = StoredMetadata(source);
-    collect_chunk_records(
-        |address| {
-            BTreeV1ChunkNodeBytes::read_from_source_with_offset_width(
-                &metadata,
-                address.get(),
-                offset_width,
-                ndims,
-            )
-            .map(ChunkNodeBytes::Source)
-        },
-        offset_width,
-        btree_address,
-    )
+    let mut tree = BTreeV1Chunks::new(btree_address, ndims, offset_width);
+    let mut chunks = Vec::new();
+    while tree.read_node(source, &mut chunks)? {}
+    Ok(chunks)
 }
 
 fn collect_chunk_records<'a>(
@@ -516,16 +506,101 @@ fn collect_chunk_tree<'a, T>(
 ) -> Result<Vec<T>, FormatError> {
     let mut visits = V1TreeVisitState::new(root, width);
     let mut result = Vec::new();
-    while let Some(admitted) = visits.next()? {
-        let address = admitted.address();
-        let bytes = read(address)?;
-        let node = CheckedChunkNode::parse(bytes.node(), admitted)?;
-        consume(address, &node, &mut result)?;
-        if let CheckedChunkNode::Internal { level, node } = node {
-            visits.push_children(level, node.children())?;
+    while visit_chunk_node(&mut visits, &mut read, |address, node| {
+        consume(address, node, &mut result)
+    })? {}
+    Ok(result)
+}
+
+/// Admits and reads the next node of a traversal, checks its level, calls `consume` with it, and
+/// queues its children.
+///
+/// Returns `false`, and reads nothing, once the traversal has no node left.
+///
+/// # Errors
+///
+/// Returns admission, node-reading, level-checking, or consumer errors.
+fn visit_chunk_node<'a>(
+    visits: &mut V1TreeVisitState,
+    read: impl FnOnce(StoredAddress) -> Result<ChunkNodeBytes<'a>, FormatError>,
+    consume: impl FnOnce(StoredAddress, &CheckedChunkNode<'_>) -> Result<(), FormatError>,
+) -> Result<bool, FormatError> {
+    let Some(admitted) = visits.next()? else {
+        return Ok(false);
+    };
+    let address = admitted.address();
+    let bytes = read(address)?;
+    let node = CheckedChunkNode::parse(bytes.node(), admitted)?;
+    consume(address, &node)?;
+    if let CheckedChunkNode::Internal { level, node } = node {
+        visits.push_children(level, node.children())?;
+    }
+    Ok(true)
+}
+
+/// A traversal of a version 1 chunk B-tree that reads one node at a time through a
+/// stored-coordinate source.
+///
+/// Between two nodes, the traversal holds the address of each node it has admitted and the child
+/// addresses it has yet to visit.
+pub(crate) struct BTreeV1Chunks {
+    visits: V1TreeVisitState,
+    /// The number of offsets in each key: the dataset rank plus the trailing offset within an
+    /// element.
+    ndims: usize,
+    width: OffsetWidth,
+}
+
+impl BTreeV1Chunks {
+    /// Starts a traversal at `root` without reading it.
+    pub(crate) fn new(root: StoredAddress, ndims: usize, width: OffsetWidth) -> Self {
+        Self {
+            visits: V1TreeVisitState::new(root, width),
+            ndims,
+            width,
         }
     }
-    Ok(result)
+
+    /// Reads the next node through `source` and, if it is a leaf, appends its chunk records to
+    /// `chunks` in stored order.
+    ///
+    /// Returns `false`, and reads nothing, once the traversal has no node left.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission errors of [`collect_chunk_info`], and errors from source reads, node
+    /// parsing, or entry decoding. A leaf whose entry decoding fails can leave some of its records
+    /// in `chunks`.
+    pub(crate) fn read_node(
+        &mut self,
+        source: &(impl StoredRead + ?Sized),
+        chunks: &mut Vec<ChunkInfo>,
+    ) -> Result<bool, FormatError> {
+        let Self {
+            visits,
+            ndims,
+            width,
+        } = self;
+        let metadata = StoredMetadata(source);
+        visit_chunk_node(
+            visits,
+            |address| {
+                BTreeV1ChunkNodeBytes::read_from_source_with_offset_width(
+                    &metadata,
+                    address.get(),
+                    *width,
+                    *ndims,
+                )
+                .map(ChunkNodeBytes::Source)
+            },
+            |_, node| {
+                if let CheckedChunkNode::Leaf(node) = node {
+                    ChunkInfo::append_leaf_chunks(chunks, *node)?;
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 /// A borrowed resident node or a source-backed metadata owner.

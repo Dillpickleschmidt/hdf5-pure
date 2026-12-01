@@ -1,5 +1,5 @@
 //! Pure-Rust tests for the public chunk-layout and filter introspection API
-//! (issue #149): `Dataset::layout`, `chunk_index`, `chunks`, and
+//! (issue #149): `Dataset::layout`, `chunk_index`, `chunks`, `iter_chunks`, and
 //! `filter_pipeline`, plus the `ChunkIndex::supports_inplace_append` helper.
 //!
 //! The pure writer emits *contiguous* (never compact) storage for unchunked
@@ -7,6 +7,8 @@
 //! extensible array, a single chunk -> single-chunk, otherwise fixed array. The
 //! `Compact` and legacy `BTreeV1` variants are exercised against
 //! reference-C-library files in `crates/crosscheck/tests/main/layout_introspection.rs`.
+//! The `iter_chunks` tests also read a version 1 B-tree index from an
+//! independently built image.
 
 use hdf5_pure::DeflateLevel;
 use hdf5_pure::Error;
@@ -15,6 +17,7 @@ use hdf5_pure::FilterId;
 use hdf5_pure::FormatError;
 use hdf5_pure::UserblockSize;
 use hdf5_pure::{ChunkIndex, Dataset, File, FileBuilder, Layout, MaxExtent};
+use test_util_hdf5::reader::ReadBackend;
 
 #[rstest::rstest]
 #[case::btree_v1(ChunkIndex::BTreeV1, false)]
@@ -140,11 +143,12 @@ fn contiguous_fixed_dataset() {
     }
     assert!(!ds.is_chunked());
     assert_eq!(ds.chunk_index().unwrap(), None);
-    let error = ds.chunks().unwrap_err();
-    assert!(
-        matches!(&error, Error::Format(FormatError::ChunkedReadError(reason)) if reason == "chunk enumeration requires a chunked dataset"),
-        "{error:?}"
-    );
+    for error in [ds.chunks().unwrap_err(), ds.iter_chunks().err().unwrap()] {
+        assert!(
+            matches!(&error, Error::Format(FormatError::ChunkedReadError(reason)) if reason == "chunk enumeration requires a chunked dataset"),
+            "{error:?}"
+        );
+    }
     assert!(ds.filter_pipeline().unwrap().is_empty());
     assert!(ds.filters().unwrap().is_empty());
 }
@@ -414,6 +418,80 @@ fn unallocated_extensible_has_no_chunks() {
     ));
     // ...but no storage is allocated, so no chunks (Ok, not Err).
     assert_eq!(ds.chunks().unwrap(), vec![]);
+}
+
+// ---- iter_chunks -------------------------------------------------------------
+
+/// Returns the bytes of a file whose dataset "data" holds the values `0..elements` in chunks
+/// of `chunk` elements.
+fn written_index_file(elements: i32, chunk: u64, maximum: MaxExtent) -> Vec<u8> {
+    let mut builder = FileBuilder::new();
+    builder
+        .create_dataset("data")
+        .with_i32_data(&(0..elements).collect::<Vec<_>>())
+        .with_chunks(&[chunk])
+        .with_maxshape(&[maximum]);
+    builder.finish().unwrap()
+}
+
+#[rstest::rstest]
+#[case::btree_v1(test_util::legacy_chunked::chunked_deflate(), ChunkIndex::BTreeV1, 5)]
+#[case::fixed_array(
+    written_index_file(8, 4, MaxExtent::Fixed(8)),
+    ChunkIndex::FixedArray,
+    2
+)]
+#[case::unallocated(
+    written_index_file(0, 8, MaxExtent::Unlimited),
+    ChunkIndex::ExtensibleArray,
+    0
+)]
+fn iter_chunks_reports_the_chunks_of_chunks_in_the_same_order(
+    #[case] bytes: Vec<u8>,
+    #[case] index: ChunkIndex,
+    #[case] count: usize,
+    #[values(ReadBackend::Bytes, ReadBackend::Streaming)] backend: ReadBackend,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chunks.h5");
+    std::fs::write(&path, bytes).unwrap();
+    let file = backend.open(&path).unwrap();
+    let dataset = file.dataset("data").unwrap();
+    assert_eq!(dataset.chunk_index().unwrap(), Some(index));
+    let chunks = dataset.chunks().unwrap();
+    assert_eq!(chunks.len(), count);
+    let iterated = dataset
+        .iter_chunks()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(iterated, chunks);
+}
+
+/// `iter_chunks` reads an extensible array index whole at the call. The iterator therefore
+/// holds the second chunk when the append runs, and the stale check still applies to it.
+#[test]
+fn iter_chunks_reports_an_edit_between_two_chunks() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edited.h5");
+    std::fs::write(&path, written_index_file(8, 4, MaxExtent::Unlimited)).unwrap();
+    let file = File::open_rw(&path).unwrap();
+    let mut dataset = file.dataset("data").unwrap();
+    let mut chunks = dataset.iter_chunks().unwrap();
+    assert_eq!(chunks.next().unwrap().unwrap().offset, [0]);
+    dataset.append(&[8_i32, 9, 10, 11]).unwrap();
+    assert!(matches!(
+        chunks.next(),
+        Some(Err(Error::StaleChunkIterator))
+    ));
+    assert!(chunks.next().is_none());
+    let iterated = dataset
+        .iter_chunks()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(iterated.len(), 3);
+    assert_eq!(iterated, dataset.chunks().unwrap());
 }
 
 #[test]
